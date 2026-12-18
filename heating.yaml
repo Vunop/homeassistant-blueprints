@@ -36,7 +36,8 @@ blueprint:
   name: Heizung Raum-Automatik (Zeit/Status, Fenster, manuell)
   author: Home Assistant User
   domain: automation
-  min_version: 2024.10.0
+  homeassistant:
+    min_version: 2024.10.0
   description: |
     ## Heizung pro Raum: Zeitplan nach Status, Fenster-Absenkung, manuelle Vorgabe
 
