@@ -1,0 +1,350 @@
+# =============================================================================
+#  Heizung Raum-Automatik (Blueprint)
+# =============================================================================
+#  Ablage:  config/blueprints/automation/<dein_ordner>/heizung_raum_automatik.yaml
+#  Danach:  Einstellungen > Automatisierungen > Blueprints > neue Automation
+#
+#  FUNKTIONSPRINZIP
+#  ----------------
+#  Der Blueprint kennt keinen "Zustandsspeicher" ausser EINEM Helper pro Raum:
+#  dem "Manuelle Temperatur"-Helper (input_number, 0 = keine manuelle Vorgabe).
+#
+#  Die Soll-Temperatur wird bei jedem Ereignis neu berechnet:
+#
+#     1. Fenster offen                      -> Frostschutz-Temperatur (5 °C)
+#     2. manuelle Temperatur > 0            -> manuelle Temperatur
+#     3. sonst Zeitplan:
+#          Away       -> Low
+#          Sleeping   -> Medium
+#          sonst      -> High
+#        ab Slowdown-Zeit: höchstens Medium  (min(Zeitplan, Medium))
+#
+#  Erkennung "manuell verstellt":
+#  Ändert sich das Temperatur-Attribut des Thermostats (und bleibt >= X Sek.
+#  stabil) und weicht vom aktuell BERECHNETEN Soll ab, kann die Änderung nicht
+#  von der Automation stammen -> sie wird im Helper gespeichert. Es braucht
+#  dafür keine Context-/User-ID-Tricks (die bei Zigbee/Z-Wave-Thermostaten
+#  unzuverlässig sind, weil Geräte-Rückmeldungen keinen Context haben).
+#  Entspricht der neue Wert dem Zeitplan-Soll, wird die manuelle Vorgabe
+#  stattdessen gelöscht ("zurück auf Automatik").
+#
+#  Manuelle Werte verfallen bei:  Sleeping an/aus, Away an/aus
+#  (optional) am Slowdown-Zeitpunkt, wenn sie über Medium liegen.
+# =============================================================================
+
+blueprint:
+  name: Heizung Raum-Automatik (Zeit/Status, Fenster, manuell)
+  author: Home Assistant User
+  domain: automation
+  min_version: 2024.10.0
+  description: |
+    ## Heizung pro Raum: Zeitplan nach Status, Fenster-Absenkung, manuelle Vorgabe
+
+    **Zeitplan (Priorität von oben nach unten)**
+    1. Fenster offen -> Thermostat auf Fenster-Temperatur (Standard 5 °C, es wird *nicht* ausgeschaltet)
+    2. Manuelle Temperatur aktiv -> diese
+    3. Away -> **Low**, Sleeping -> **Medium**, sonst **High** (Away hat Vorrang vor Sleeping)
+    4. Ab der Slowdown-Zeit (bis Mitternacht) gilt höchstens **Medium**
+
+    **Manuelle Temperatur**
+    - Jede Änderung am Thermostat (App, Dashboard, Drehrad), die nicht vom Blueprint kommt, wird im Helper gespeichert.
+    - Sie überlebt Fenster auf/zu und Neustarts.
+    - Sie wird verworfen bei Wechsel von Sleeping oder Away (an *und* aus) sowie optional zur Slowdown-Zeit, wenn sie über Medium liegt.
+    - Wird wieder genau der Zeitplan-Wert eingestellt, gilt wieder die Automatik.
+    - Manuelle Vorgabe von Hand verwerfen: Helper auf **0** setzen.
+
+    **Benötigte Helper**
+    - `input_number` Low / Medium / High (z. B. 10 / 18 / 22)
+    - `input_boolean` Sleeping, Away
+    - `input_datetime` Slowdown-Zeit (**nur Zeit**, z. B. 20:00)
+    - `input_number` "Manuelle Temperatur" **pro Raum**: min 0, max 35, **Schrittweite 0.5** (oder 0.1), Modus Eingabefeld
+
+    **Hinweise**
+    - Pro Raum / Thermostat eine eigene Automation (eigener Manuell-Helper) anlegen; Zeit-/Status-Helper können geteilt werden.
+    - Mehrere Fensterkontakte pro Raum sind möglich (ein offenes genügt).
+
+  input:
+    devices:
+      name: Geräte
+      icon: mdi:radiator
+      collapsed: false
+      input:
+        climate_entity:
+          name: Heizkörper-Thermostat
+          selector:
+            entity:
+              domain: climate
+        window_sensors:
+          name: Fensterkontakt(e)
+          description: Zustand "on" = offen.
+          selector:
+            entity:
+              domain: binary_sensor
+              multiple: true
+
+    helpers:
+      name: Helper
+      icon: mdi:form-select
+      collapsed: false
+      input:
+        temp_low:
+          name: Temperatur Low (Away)
+          selector:
+            entity:
+              domain: input_number
+        temp_medium:
+          name: Temperatur Medium (Schlafen / Slowdown-Obergrenze)
+          selector:
+            entity:
+              domain: input_number
+        temp_high:
+          name: Temperatur High (Normal)
+          selector:
+            entity:
+              domain: input_number
+        sleeping_entity:
+          name: Status Sleeping
+          selector:
+            entity:
+              domain: [input_boolean, binary_sensor, switch]
+        away_entity:
+          name: Status Away
+          selector:
+            entity:
+              domain: [input_boolean, binary_sensor, switch]
+        slowdown_entity:
+          name: Slowdown-Zeit
+          description: input_datetime mit **nur Uhrzeit** (kein Datum).
+          selector:
+            entity:
+              domain: input_datetime
+        manual_helper:
+          name: Manuelle Temperatur (pro Raum!)
+          description: input_number, min 0, max 35, Schrittweite 0.5. Wert 0 = keine manuelle Vorgabe.
+          selector:
+            entity:
+              domain: input_number
+
+    options:
+      name: Optionen
+      icon: mdi:tune
+      collapsed: true
+      input:
+        window_open_temperature:
+          name: Temperatur bei offenem Fenster
+          default: 5
+          selector:
+            number:
+              min: 4
+              max: 15
+              step: 0.5
+              unit_of_measurement: °C
+              mode: box
+        window_open_delay:
+          name: Verzögerung bis "Fenster offen" wirkt
+          default: 30
+          selector:
+            number:
+              min: 0
+              max: 600
+              unit_of_measurement: s
+              mode: box
+        manual_debounce:
+          name: Entprellzeit für manuelle Änderungen
+          description: Die geänderte Temperatur muss so lange stabil bleiben, bevor sie als manuell gilt (filtert Zwischenwerte der Thermostate).
+          default: 20
+          selector:
+            number:
+              min: 5
+              max: 300
+              unit_of_measurement: s
+              mode: box
+        tolerance:
+          name: Toleranz
+          description: Abweichung, ab der ein Wert als "manuell" gilt (fängt Rundung der Thermostate ab).
+          default: 0.3
+          selector:
+            number:
+              min: 0.1
+              max: 1
+              step: 0.1
+              unit_of_measurement: °C
+              mode: box
+        slowdown_discards_manual:
+          name: Slowdown verwirft manuelle Werte über Medium
+          default: true
+          selector:
+            boolean:
+
+mode: queued
+max: 10
+max_exceeded: silent
+
+# -----------------------------------------------------------------------------
+#  Trigger
+# -----------------------------------------------------------------------------
+triggers:
+  # Sleeping/Away gewechselt -> manuelle Temperatur verwerfen
+  - trigger: state
+    id: mode_change
+    entity_id:
+      - !input sleeping_entity
+      - !input away_entity
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+
+  # Fenster offen (mit Verzögerung) / zu
+  - trigger: state
+    id: window_open
+    entity_id: !input window_sensors
+    to: "on"
+    for:
+      seconds: !input window_open_delay
+  - trigger: state
+    id: window_closed
+    entity_id: !input window_sensors
+    to: "off"
+
+  # Slowdown-Zeit erreicht
+  - trigger: time
+    id: slowdown
+    at: !input slowdown_entity
+
+  # Temperatur-Helper oder manueller Helper geändert -> neu berechnen
+  - trigger: state
+    id: config_change
+    entity_id:
+      - !input temp_low
+      - !input temp_medium
+      - !input temp_high
+      - !input manual_helper
+    not_from: [unavailable, unknown]
+
+  # Thermostat-Sollwert geändert (und stabil) -> evtl. manuelle Änderung
+  - trigger: state
+    id: manual
+    entity_id: !input climate_entity
+    attribute: temperature
+    for:
+      seconds: !input manual_debounce
+
+  # Neustart / Thermostat wieder erreichbar -> Sollwert herstellen
+  - trigger: homeassistant
+    id: reapply
+    event: start
+  - trigger: state
+    id: reapply
+    entity_id: !input climate_entity
+    from: unavailable
+
+# -----------------------------------------------------------------------------
+#  Variablen (werden bei jedem Lauf frisch berechnet)
+# -----------------------------------------------------------------------------
+variables:
+  climate_entity: !input climate_entity
+  window_sensors: !input window_sensors
+  sleeping_entity: !input sleeping_entity
+  away_entity: !input away_entity
+  slowdown_entity: !input slowdown_entity
+  manual_helper: !input manual_helper
+  temp_low_entity: !input temp_low
+  temp_medium_entity: !input temp_medium
+  temp_high_entity: !input temp_high
+  window_temp: !input window_open_temperature
+  tolerance: !input tolerance
+  discard_on_slowdown: !input slowdown_discards_manual
+
+  t_low: "{{ states(temp_low_entity) | float(10) }}"
+  t_medium: "{{ states(temp_medium_entity) | float(18) }}"
+  t_high: "{{ states(temp_high_entity) | float(22) }}"
+
+  away: "{{ is_state(away_entity, 'on') }}"
+  sleeping: "{{ is_state(sleeping_entity, 'on') }}"
+  window_open: >-
+    {{ expand(window_sensors) | selectattr('state', 'eq', 'on') | list | count > 0 }}
+  after_slowdown: >-
+    {% set s = states(slowdown_entity) %}
+    {{ s not in ['unknown', 'unavailable'] and now().strftime('%H:%M:%S') >= s }}
+
+  # Zeitplan-Soll (ohne Fenster und ohne manuelle Vorgabe)
+  scheduled_target: >-
+    {% set base = t_low if away else (t_medium if sleeping else t_high) %}
+    {{ ([base, t_medium] | min) if after_slowdown else base }}
+
+  manual_value: "{{ states(manual_helper) | float(0) }}"
+
+  # Soll, das die Automation JETZT erwartet
+  expected: >-
+    {{ window_temp if window_open
+       else (manual_value if manual_value > 0 else scheduled_target) }}
+
+  current_temp: "{{ state_attr(climate_entity, 'temperature') | float(none) }}"
+
+  # Weicht der Ist-Sollwert vom erwarteten ab? -> nicht von uns, also manuell
+  manual_detected: >-
+    {{ current_temp is not none
+       and ((current_temp - (expected | float)) | abs) > (tolerance | float) }}
+
+# Manuell-Trigger ohne echte Abweichung -> nichts tun
+conditions:
+  - condition: template
+    value_template: "{{ trigger.id != 'manual' or manual_detected }}"
+
+# -----------------------------------------------------------------------------
+#  Aktionen
+# -----------------------------------------------------------------------------
+actions:
+  # 1) Manuellen Helper pflegen
+  - choose:
+      # Manuelle Änderung speichern (oder löschen, wenn = Zeitplan)
+      - conditions: "{{ trigger.id == 'manual' }}"
+        sequence:
+          - variables:
+              new_manual: >-
+                {{ 0 if ((current_temp - (scheduled_target | float)) | abs) <= (tolerance | float)
+                   else (current_temp | round(1)) }}
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ manual_helper }}"
+            data:
+              value: "{{ new_manual }}"
+
+      # Statuswechsel -> manuelle Vorgabe verwerfen
+      - conditions: "{{ trigger.id == 'mode_change' }}"
+        sequence:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ manual_helper }}"
+            data:
+              value: 0
+
+      # Slowdown -> manuelle Vorgabe über Medium verwerfen
+      - conditions: >-
+          {{ trigger.id == 'slowdown' and discard_on_slowdown
+             and manual_value > (t_medium | float) }}
+        sequence:
+          - action: input_number.set_value
+            target:
+              entity_id: "{{ manual_helper }}"
+            data:
+              value: 0
+
+  # 2) Soll mit frischem Helper-Stand neu berechnen
+  - variables:
+      effective_now: >-
+        {% set m = states(manual_helper) | float(0) %}
+        {{ window_temp if window_open else (m if m > 0 else scheduled_target) }}
+
+  # 3) Nur setzen, wenn nötig (verhindert unnötigen Funkverkehr)
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not is_state(climate_entity, 'unavailable')
+             and ((state_attr(climate_entity, 'temperature') | float(-100)
+                   - (effective_now | float)) | abs) > 0.05 }}
+    then:
+      - action: climate.set_temperature
+        target:
+          entity_id: "{{ climate_entity }}"
+        data:
+          temperature: "{{ effective_now | float }}"
