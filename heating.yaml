@@ -42,7 +42,7 @@ blueprint:
     ## Heizung pro Raum: Zeitplan nach Status, Fenster-Absenkung, manuelle Vorgabe
 
     **Zeitplan (Priorität von oben nach unten)**
-    1. Fenster offen -> Thermostat auf Fenster-Temperatur (Standard 5 °C, es wird *nicht* ausgeschaltet)
+    1. Fenster offen -> Thermostat **sofort** auf Fenster-Temperatur (Standard 5 °C, es wird *nicht* ausgeschaltet). Nach dem Schließen gilt das Fenster noch für die eingestellte Verzögerung als offen, erst danach wird wieder geheizt.
     2. Manuelle Temperatur aktiv -> diese
     3. Away -> **Low**, Sleeping -> **Medium**, sonst **High** (Away hat Vorrang vor Sleeping)
     4. Ab der Slowdown-Zeit (bis Mitternacht) gilt höchstens **Medium**
@@ -141,9 +141,10 @@ blueprint:
               step: 0.5
               unit_of_measurement: °C
               mode: box
-        window_open_delay:
-          name: Verzögerung bis "Fenster offen" wirkt
-          default: 30
+        window_close_delay:
+          name: Verzögerung bis nach dem Schließen wieder geheizt wird
+          description: Beim Öffnen wird sofort abgesenkt. Nach dem Schließen gilt das Fenster noch so lange als offen.
+          default: 60
           selector:
             number:
               min: 0
@@ -194,17 +195,18 @@ triggers:
     not_from: [unavailable, unknown]
     not_to: [unavailable, unknown]
 
-  # Fenster offen (mit Verzögerung) / zu
+  # Fenster offen: sofort absenken
   - trigger: state
     id: window_open
     entity_id: !input window_sensors
     to: "on"
-    for:
-      seconds: !input window_open_delay
+  # Fenster zu: erst nach der Verzögerung wieder heizen
   - trigger: state
     id: window_closed
     entity_id: !input window_sensors
     to: "off"
+    for:
+      seconds: !input window_close_delay
 
   # Slowdown-Zeit erreicht
   - trigger: time
@@ -231,12 +233,19 @@ triggers:
 
   # Neustart / Thermostat wieder erreichbar -> Sollwert herstellen
   - trigger: homeassistant
-    id: reapply
+    id: ha_start
     event: start
   - trigger: state
     id: reapply
     entity_id: !input climate_entity
     from: unavailable
+
+  # Sicherheitsnetz: alle 5 Minuten Sollwert prüfen (z. B. falls nach einem
+  # Neustart oder Ausfall ein Ereignis verpasst wurde). Ist nichts abzuändern,
+  # passiert nichts.
+  - trigger: time_pattern
+    id: periodic
+    minutes: "/5"
 
 # -----------------------------------------------------------------------------
 #  Variablen (werden bei jedem Lauf frisch berechnet)
@@ -261,8 +270,24 @@ variables:
 
   away: "{{ is_state(away_entity, 'on') }}"
   sleeping: "{{ is_state(sleeping_entity, 'on') }}"
+  window_close_delay: !input window_close_delay
+
+  # Fenster gilt als offen, wenn ein Kontakt offen ist ODER vor weniger als
+  # <Verzögerung> Sekunden geschlossen wurde. So greift die Nachlaufzeit auch,
+  # wenn in der Wartezeit ein anderes Ereignis die Automation auslöst.
+  # Nach einem HA-Start wird die Nachlaufzeit ignoriert (last_changed wäre dann
+  # der Startzeitpunkt, nicht der echte Schließzeitpunkt).
   window_open: >-
-    {{ expand(window_sensors) | selectattr('state', 'eq', 'on') | list | count > 0 }}
+    {% set grace = 0 if (trigger is defined and trigger.id == 'ha_start')
+                   else ((window_close_delay | float(0)) - 1) %}
+    {% set ns = namespace(open=false) %}
+    {% for s in expand(window_sensors) %}
+      {% if s.state == 'on'
+         or (s.state == 'off' and (now() - s.last_changed).total_seconds() < grace) %}
+        {% set ns.open = true %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.open }}
   after_slowdown: >-
     {% set s = states(slowdown_entity) %}
     {{ s not in ['unknown', 'unavailable'] and now().strftime('%H:%M:%S') >= s }}
